@@ -1621,11 +1621,15 @@ static void buttonpress(XEvent *e) {
     XButtonPressedEvent *ev = &e->xbutton;
 
     if ((c = wintoclient(ev->window))) {
-        if (!c->ispanel) {
+        if (!c->ispanel && c != selmon->sel) {
             focus(c);
             restack(selmon);
         }
     } else if ((c = frametoclient(ev->window))) {
+        if (!c->ispanel && c != selmon->sel) {
+            focus(c);
+            restack(selmon);
+        }
         #if SHOW_BUTTONS
         int fx, fy;
         Window child;
@@ -1649,7 +1653,7 @@ static void buttonpress(XEvent *e) {
         unsigned int mask;
         if (XQueryPointer(dpy, root, &child, &child, &rx, &ry, &cx, &cy, &mask))
             if ((c = wintoclient(child))) {
-                if (!c->ispanel) {
+                if (!c->ispanel && c != selmon->sel) {
                     focus(c);
                     restack(selmon);
                 }
@@ -1664,6 +1668,10 @@ static void buttonpress(XEvent *e) {
 }
 
 static void enternotify(XEvent *e) {
+#if !FOCUS_ON_MOUSE_HOVER
+    (void)e;
+    return;
+#else
     XCrossingEvent *ev = &e->xcrossing;
     Client *c;
     if ((ev->mode != NotifyNormal || ev->detail == NotifyInferior) && ev->window != root)
@@ -1672,6 +1680,7 @@ static void enternotify(XEvent *e) {
         focus(c);
         restack(selmon);
     }
+#endif
 }
 
 static void expose(XEvent *e) {

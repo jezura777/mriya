@@ -2,23 +2,23 @@
 #define CONFIG_H
 
 // double border settings
-#define OUTER_BORDER_WIDTH 0
+#define OUTER_BORDER_WIDTH 2
 #define INNER_BORDER_WIDTH 0
 #define BORDER_WIDTH (OUTER_BORDER_WIDTH + INNER_BORDER_WIDTH)
 
 // gap and snap settings
 #define INNER_GAP 30
-#define OUTER_GAP 50
+#define OUTER_GAP 50-(17*2)
 #define SNAP 32
 
 // colors
-#define NORM_BG "#222222"
-#define NORM_OUTER_BORDER "#ede5d4"
-#define NORM_INNER_BORDER "#111111"
-#define SEL_BG "#111111"
-#define SEL_OUTER_BORDER "#ede5d4"
-#define SEL_INNER_BORDER "#ffffff"
-#define URGENT_COLOR "#ede5d4"
+#define SEL_BG "#0f1110"
+#define SEL_OUTER_BORDER "#09019b"
+#define SEL_INNER_BORDER "#09019b"
+#define NORM_BG "#9d8a75"
+#define NORM_OUTER_BORDER "#dad0c7"
+#define NORM_INNER_BORDER "#dad0c7"
+#define URGENT_COLOR "#dd5588"
 
 // titlebar colors
 #define TITLE_ACTIVE_BG   SEL_BG
@@ -27,8 +27,8 @@
 #define TITLE_INACTIVE_FG NORM_OUTER_BORDER
 
 // titlebar toggles
-#define SHOW_TITLEBAR 1
-#define SHOW_TITLE   1
+#define SHOW_TITLEBAR 0
+#define SHOW_TITLE   0
 #define SHOW_BUTTONS 0
 
 // modifier key
@@ -39,8 +39,7 @@
 // programs
 #define TERM "st"
 #define DMENU "dmenu_run"
-#define BROWSER "zen-browser"
-#define FILEMANAGER "xfe"
+#define BROWSER "librewolf"
 
 // audio and brightness commands
 #define VOL_UP    "amixer -q set Master 5%+"
@@ -51,10 +50,15 @@
 
 #define SCROLL_WHEEL_WS 1
 
+// 1 = focus follows mouse hover (EnterNotify); 0 = hover never focuses,
+//     focus only via keyboard or by clicking a window that is not focused
+#define FOCUS_ON_MOUSE_HOVER 0
+
 // autostart commands
 static const char *autostart_cmds[] = {
-    "xrandr --output HDMI-A-0 --left-of DisplayPort-0 --primary --auto",
-    "setxkbmap -layout us,cz -variant ,qwerty -option grp:win_space_toggle",
+    "mriya-bar.sh",
+    "xrandr --output HDMI-A-0 --right-of DisplayPort-0 --primary --auto",
+    "setxkbmap -layout us,cz -variant ,qwerty -option grp:shifts_toggle",
     "xrdb -merge ~/.Xresources",
     "dunst &",
     "wal -R",
@@ -62,21 +66,11 @@ static const char *autostart_cmds[] = {
 
 #define AUTOSTART_LEN (sizeof autostart_cmds / sizeof autostart_cmds[0])
 
-// workspace tags
-static const char *tags[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9" };
-
 // window rules
 static const Rule rules[] = {
     { "Gimp", NULL, NULL, 0, 1, -1 },
     { "Firefox", NULL, NULL, 1 << 8, 0, -1 },
     { "St", NULL, NULL, 0, 0, -1 },
-};
-
-// layout symbols
-static const Layout layouts[] = {
-    { "[=]", tile },
-    { "><>", NULL },
-    { "[M]", monocle },
 };
 
 // tag keybind generator
@@ -93,13 +87,15 @@ static const Layout layouts[] = {
 static void spawn(const char *arg);
 static void killclient(const char *arg);
 static void quit(const char *arg);
-static void restartwm(const char *arg);
+static void focusmon(const char *arg);
+static void tagmon(const char *arg);
 static void focusleft(const char *arg);
 static void focusright(const char *arg);
 static void setgaps(const char *arg);
 static void zoom(const char *arg);
 static void togglefloating(const char *arg);
 static void togglemaximize(const char *arg);
+static void restartwm(const char *arg);
 static void togglefullscreen(const char *arg);
 static void view(const char *arg);
 static void toggleview(const char *arg);
@@ -122,6 +118,10 @@ static Key keys[] = {
     // focus navigation (vim style hjkl)
     KEY(MODKEY, XK_h, focusleft, NULL)
     KEY(MODKEY, XK_l, focusright, NULL)
+    KEY(MODKEY, XK_bracketleft, focusmon, "-")
+    KEY(MODKEY, XK_bracketright, focusmon, "+")
+    KEY(MODKEY|ShiftMask, XK_bracketleft, tagmon, "-")
+    KEY(MODKEY|ShiftMask, XK_bracketright, tagmon, "+")
     //KEY(MODKEY, XK_Left, focusleft, NULL)
     //KEY(MODKEY, XK_Right, focusright, NULL)
     // workspace navigation
@@ -169,11 +169,7 @@ static Button buttons[] = {
 
 #define STRIP_ALIGN 0
 
-#define TILE_IN_STRIP 0
-
 #define SHOW_MOVE_INDICATOR 1
 #define MOVE_INDICATOR_COLOR "#557799"
-#define MOVE_INDICATOR_BG MOVE_INDICATOR_COLOR
-#define MOVE_OVERLAY_COLOR MOVE_INDICATOR_COLOR
 
 #endif
