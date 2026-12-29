@@ -164,6 +164,10 @@ static Button buttons[] = {
     { MODKEY, Button3, resizemouse, NULL },
 };
 
+// new window width, as a percentage of the primary monitor's usable width
+// (100 = whole screen, 50 = half the screen)
+#define NEW_WINDOW_WIDTH_PERCENT 100
+
 // misc settings
 #define INSERT_END 1
 

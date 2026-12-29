@@ -55,14 +55,9 @@ typedef struct Monitor {
     int num;
     int bh;
     int bbh;
-    Client *clients;
-    Client *stack;
-    Client *sel;
-    int scroll_x;
-    int workspace;
+    int primary;
     struct Monitor *next;
     struct Monitor *prev;
-    Client *lastsel[MAX_WORKSPACES];
 } Monitor;
 
 typedef struct {
@@ -101,8 +96,8 @@ static void monocle(Monitor *m);
 #define LENGTH(X) (sizeof X / sizeof X[0])
 #define BUTTONMASK (ButtonPressMask|ButtonReleaseMask)
 #define CLEANMASK(mask) (mask & ~(numlockmask|LockMask) & (ShiftMask|ControlMask|Mod1Mask|Mod2Mask|Mod3Mask|Mod4Mask|Mod5Mask))
-#define ISVISIBLE(C) (C->workspace == selmon->workspace)
-#define ISVISIBLE_MON(m, C) ((C)->workspace == (m)->workspace)
+#define ISVISIBLE(C) (C->workspace == workspace)
+#define ISVISIBLE_MON(m, C) ((C)->workspace == workspace)
 
 static Display *dpy;
 static int screen;
@@ -110,6 +105,12 @@ static Window root;
 static int sw, sh;
 static Monitor *mons = NULL;
 static Monitor *selmon = NULL;
+static Client *ws_clients[MAX_WORKSPACES];
+static Client *ws_stack[MAX_WORKSPACES];
+static Client *sel;
+static int scroll_x;
+static int workspace;
+static Client *lastsel[MAX_WORKSPACES];
 static int running = 1;
 static int restart = 0;
 static volatile sig_atomic_t need_rekey = 0;
@@ -197,7 +198,7 @@ static void quit(const char *arg);
 static void resize(Client *c, int x, int y, int w, int h, int interact);
 static void configure(Client *c);
 static void resizemouse(const char *arg);
-static void restack(Monitor *m);
+static void restack(void);
 static void restartwm(const char *arg);
 static void run(void);
 static void scan(void);
@@ -208,7 +209,7 @@ static void setclientstate(Client *c, long state);
 static void setfocus(Client *c);
 static void setfullscreen(Client *c, int fullscreen);
 static void setup(void);
-static void showhide(Monitor *m);
+static void showhide(void);
 static void sigchld(int unused);
 static void spawn(const char *arg);
 static void tag(const char *arg);
@@ -244,8 +245,16 @@ static void scrollright(const char *arg);
 static void setgaps(const char *arg);
 static void ws_up(const char *arg);
 static void ws_down(const char *arg);
-static void arrange(Monitor *m);
-static int get_total_strip_width(Monitor *m);
+static void arrange(void);
+static int get_total_strip_width(void);
+static Monitor *first_mon(void);
+static Monitor *leftmost_mon(void);
+static Monitor *monitor_at(int x);
+static int display_span(void);
+static void clamp_scroll(void);
+static int is_tiled(Client *c);
+static void move_client_workspace(Client *c, int ws);
+static int is_tiled_in(Client *c);
 static void attach(Client *c);
 static void attachstack(Client *c);
 
@@ -306,6 +315,39 @@ static void sigchld(int unused) {
     while (0 < waitpid(-1, NULL, WNOHANG));
 }
 
+static Monitor *first_mon(void) {
+    Monitor *m;
+    for (m = mons; m; m = m->next) if (m->primary) return m;
+    return mons;
+}
+
+static Monitor *leftmost_mon(void) {
+    Monitor *m, *best = NULL;
+    for (m = mons; m; m = m->next)
+        if (!best || m->x < best->x || (m->x == best->x && m->y < best->y)) best = m;
+    return best;
+}
+
+static Monitor *monitor_at(int x) {
+    Monitor *m, *last = NULL;
+    for (m = mons; m; m = m->next) {
+        last = m;
+        if (x >= m->x && x < m->x + (int)m->width) return m;
+    }
+    return last;
+}
+
+static int display_span(void) {
+    Monitor *m;
+    int min_x = 0, max_right = 0, first = 1;
+    for (m = mons; m; m = m->next) {
+        if (first || m->x < min_x) min_x = m->x;
+        if (first || m->x + (int)m->width > max_right) max_right = m->x + (int)m->width;
+        first = 0;
+    }
+    return max_right - min_x;
+}
+
 static void sigrekey(int sig) {
     need_rekey = 1;
 }
@@ -331,19 +373,14 @@ static Monitor *createmon(int num, int x, int y, int w, int h) {
     m->height = h;
     m->bh = 0;
     m->bbh = 0;
-    m->scroll_x = 0;
-    m->workspace = 0;
-    m->clients = NULL;
-    m->stack = NULL;
-    m->sel = NULL;
+    m->primary = 0;
     m->next = NULL;
     m->prev = NULL;
-    memset(m->lastsel, 0, sizeof(m->lastsel));
     return m;
 }
 
 #define MAX_MONITORS 32
-typedef struct { int x, y; unsigned int width, height; } Geom;
+typedef struct { int x, y; unsigned int width, height; int primary; } Geom;
 
 static int query_monitors(Geom *geoms, int max) {
     XRRMonitorInfo *infos;
@@ -357,12 +394,12 @@ static int query_monitors(Geom *geoms, int max) {
                 if (geoms[j].x == infos[i].x && geoms[j].y == infos[i].y &&
                     geoms[j].width == infos[i].width && geoms[j].height == infos[i].height) break;
             if (j < count) continue;
-            geoms[count++] = (Geom){ infos[i].x, infos[i].y, infos[i].width, infos[i].height };
+            geoms[count++] = (Geom){ infos[i].x, infos[i].y, infos[i].width, infos[i].height, infos[i].primary };
         }
     }
     if (infos) XFree(infos);
     if (count == 0 && sw > 0 && sh > 0) {
-        geoms[0] = (Geom){ 0, 0, (unsigned int)sw, (unsigned int)sh };
+        geoms[0] = (Geom){ 0, 0, (unsigned int)sw, (unsigned int)sh, 1 };
         count = 1;
     }
     return count;
@@ -373,6 +410,7 @@ static int updategeom(void) {
     Monitor *old[MAX_MONITORS];
     int n_old = 0, n_new, i, dirty = 0;
     Monitor *m;
+    Client *c;
     if (sw <= 0 || sh <= 0) return 0;
     n_new = query_monitors(geoms, MAX_MONITORS);
     if (n_new <= 0) return 0;
@@ -383,6 +421,7 @@ static int updategeom(void) {
                 old[i]->width != geoms[i].width || old[i]->height != geoms[i].height) {
                 old[i]->x = geoms[i].x; old[i]->y = geoms[i].y;
                 old[i]->width = geoms[i].width; old[i]->height = geoms[i].height;
+                old[i]->primary = geoms[i].primary;
                 dirty = 1;
             }
         } else {
@@ -391,20 +430,10 @@ static int updategeom(void) {
         }
     }
     for (i = n_new; i < n_old; i++) {
-        Client *c;
-        while (old[i]->clients) {
-            c = old[i]->clients;
-            if (c->prev) c->prev->next = c->next;
-            if (c->next) c->next->prev = c->prev;
-            if (c == old[i]->clients) old[i]->clients = c->next;
-            if (c->next_stack) c->next_stack->prev_stack = c->prev_stack;
-            if (c->prev_stack) c->prev_stack->next_stack = c->next_stack;
-            if (c == old[i]->stack) old[i]->stack = c->next_stack;
-            c->next = c->prev = c->next_stack = c->prev_stack = NULL;
-            c->monitor = old[0];
-            c->workspace = old[0]->workspace;
-            attach(c); attachstack(c);
-        }
+        int w;
+        for (w = 0; w < MAX_WORKSPACES; w++)
+            for (c = ws_clients[w]; c; c = c->next)
+                if (c->monitor == old[i]) c->monitor = old[0];
         if (selmon == old[i]) selmon = old[0];
         free(old[i]);
         dirty = 1;
@@ -421,18 +450,18 @@ static int updategeom(void) {
 
 static Client *wintoclient(Window w) {
     Client *c;
-    Monitor *m;
-    for (m = mons; m; m = m->next)
-        for (c = m->clients; c; c = c->next)
+    int w_;
+    for (w_ = 0; w_ < MAX_WORKSPACES; w_++)
+        for (c = ws_clients[w_]; c; c = c->next)
             if (c->window == w) return c;
     return NULL;
 }
 
 static Client *frametoclient(Window w) {
     Client *c;
-    Monitor *m;
-    for (m = mons; m; m = m->next)
-        for (c = m->clients; c; c = c->next)
+    int w_;
+    for (w_ = 0; w_ < MAX_WORKSPACES; w_++)
+        for (c = ws_clients[w_]; c; c = c->next)
             if (c->frame == w) return c;
     return NULL;
 }
@@ -509,7 +538,7 @@ static void updatewindowtype(Client *c) {
 static void updatewmhints(Client *c) {
     XWMHints *wmh;
     if ((wmh = XGetWMHints(dpy, c->window))) {
-        if (c == selmon->sel && wmh->flags & XUrgencyHint) {
+        if (c == sel && wmh->flags & XUrgencyHint) {
             wmh->flags &= ~XUrgencyHint;
             XSetWMHints(dpy, c->window, wmh);
         } else
@@ -594,20 +623,17 @@ static void setfocus(Client *c) {
 }
 
 static void focus(Client *c) {
-    Client *old = selmon->sel;
-    Monitor *target = c ? (c->monitor ? c->monitor : selmon) : selmon;
-    if (!c || !ISVISIBLE_MON(target, c))
-        for (c = target->stack; c && !ISVISIBLE_MON(target, c); c = c->next_stack);
-    if (selmon->sel && selmon->sel != c)
-        unfocus(selmon->sel, 0);
+    Client *old = sel;
+    if (!c || !ISVISIBLE(c))
+        for (c = ws_stack[workspace]; c && !ISVISIBLE(c); c = c->next_stack);
+    if (sel && sel != c) unfocus(sel, 0);
     if (c) {
-        if (c->monitor != selmon) selmon = c->monitor;
+        selmon = monitor_at(c->x);
         if (c->state == STATE_FLOATING) {
-            if (c->frame) XRaiseWindow(dpy, c->frame);
-            else XRaiseWindow(dpy, c->window);
+            if (c->frame) XRaiseWindow(dpy, c->frame); else XRaiseWindow(dpy, c->window);
         }
-        selmon->sel = c;
-        selmon->lastsel[selmon->workspace] = c;
+        sel = c;
+        lastsel[workspace] = c;
         setfocus(c);
         XUngrabKeyboard(dpy, CurrentTime);
         if (!c->frame) XSetWindowBorder(dpy, c->window, col_sel_outer_border);
@@ -618,7 +644,7 @@ static void focus(Client *c) {
         }
         drawbar(selmon);
     } else {
-        selmon->sel = NULL;
+        sel = NULL;
         XSetInputFocus(dpy, root, RevertToPointerRoot, CurrentTime);
         XUngrabKeyboard(dpy, CurrentTime);
         XDeleteProperty(dpy, root, XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False));
@@ -678,104 +704,113 @@ static void grabkeys(void) {
                     True, GrabModeAsync, GrabModeAsync);
 }
 
-static int get_total_strip_width(Monitor *m) {
+static int col_w_of(void) {
+    int usable = first_mon()->width - 2 * outer_gaps;
+    int cw = (usable - inner_gaps) / 2;
+    if (cw < 200) cw = 200;
+    return cw;
+}
+
+static int is_tiled_in(Client *c) {
+    return c && c->state != STATE_FLOATING && c->state != STATE_FULLSCREEN && !c->ispanel;
+}
+
+static int is_tiled(Client *c) { return is_tiled_in(c); }
+
+static void clamp_scroll(void) {
+    int total = get_total_strip_width();
+    int span = display_span();
+    if (total < span) {
+#if STRIP_ALIGN == 0
+        scroll_x = 0;
+#elif STRIP_ALIGN == 1
+        scroll_x = span - total;
+#else
+        scroll_x = (span - total) / 2;
+#endif
+    } else {
+        int max_scroll = -(total - span);
+        if (max_scroll > 0) max_scroll = 0;
+        if (scroll_x > 0) scroll_x = 0;
+        if (scroll_x < max_scroll) scroll_x = max_scroll;
+    }
+}
+
+static int get_total_strip_width(void) {
     Client *c;
     Client *tiled[MAX_CLIENTS];
     int n = 0;
     int total = 2 * outer_gaps;
-    int usable = m->width - 2 * outer_gaps;
+    int usable = first_mon()->width - 2 * outer_gaps;
     int col_w = (usable - inner_gaps) / 2;
     int actual_inner = usable - 2 * col_w;
     if (col_w < 200) { col_w = 200; actual_inner = inner_gaps; }
-
-    for (c = m->clients; c; c = c->next) {
-        if (!ISVISIBLE_MON(m, c) || c->state == STATE_FLOATING || c->state == STATE_FULLSCREEN || c->ispanel) continue;
+    for (c = ws_clients[workspace]; c; c = c->next) {
+        if (c->state == STATE_FLOATING || c->state == STATE_FULLSCREEN || c->ispanel) continue;
         if (n < MAX_CLIENTS) tiled[n++] = c;
     }
-
     int i = 0;
     while (i < n) {
-        if (tiled[i]->state == STATE_MAXIMIZED) {
-            total += tiled[i]->width + actual_inner;
-        } else {
-            total += col_w + actual_inner;
-        }
+        if (tiled[i]->state == STATE_MAXIMIZED) total += tiled[i]->width + actual_inner;
+        else total += col_w + actual_inner;
         i++;
     }
-    if (total > 2 * outer_gaps)
-        total -= actual_inner;
+    if (total > 2 * outer_gaps) total -= actual_inner;
     return total;
 }
 
-static void arrange(Monitor *m) {
+static void arrange(void) {
     Client *c;
     Client *tiled[MAX_CLIENTS];
     int n = 0;
     int total_width = 0;
-    int mon_y = m->y;
-    int mon_h = m->height;
-    int usable = m->width - 2 * outer_gaps;
+    int usable = first_mon()->width - 2 * outer_gaps;
     int col_w = (usable - inner_gaps) / 2;
     int actual_inner = usable - 2 * col_w;
     if (col_w < 200) { col_w = 200; actual_inner = inner_gaps; }
-
-    int total = get_total_strip_width(m);
-    if (total < m->width) {
-#if STRIP_ALIGN == 0
-        m->scroll_x = 0;
-#elif STRIP_ALIGN == 1
-        m->scroll_x = m->width - total;
-#else
-        m->scroll_x = (m->width - total) / 2;
-#endif
-    } else {
-        int max_scroll = -(total - m->width);
-        if (max_scroll > 0) max_scroll = 0;
-        if (m->scroll_x > 0) m->scroll_x = 0;
-        if (m->scroll_x < max_scroll) m->scroll_x = max_scroll;
+    clamp_scroll();
+    {
+        int w;
+        for (w = 0; w < MAX_WORKSPACES; w++) {
+            if (w == workspace) continue;
+            for (c = ws_clients[w]; c; c = c->next) {
+                int hx, hy;
+                if (c->ispanel) continue;
+                hx = -(int)c->width - outer_gaps - 1;
+                hy = -(int)c->height - TITLE_HEIGHT - outer_gaps - 1;
+                if (c->frame) XMoveWindow(dpy, c->frame, hx, hy);
+                else XMoveWindow(dpy, c->window, hx, hy);
+            }
+        }
     }
-
-    for (c = m->clients; c; c = c->next) {
-        if (c->ispanel) {
-            XRaiseWindow(dpy, c->window);
-            continue;
-        }
-        if (!ISVISIBLE_MON(m, c)) {
-            int hx = -(int)c->width - outer_gaps - 1;
-            int hy = -(int)c->height - TITLE_HEIGHT - outer_gaps - 1;
-            if (c->frame) XMoveWindow(dpy, c->frame, hx, hy);
-            XMoveWindow(dpy, c->window, hx, hy);
-            continue;
-        }
+    for (c = ws_clients[workspace]; c; c = c->next) {
+        if (c->ispanel) { XRaiseWindow(dpy, c->window); continue; }
         if (c->state == STATE_FLOATING) {
             resize(c, c->x, c->y, c->width, c->height, 0);
-            if (c->frame) XRaiseWindow(dpy, c->frame);
-            else XRaiseWindow(dpy, c->window);
+            if (c->frame) XRaiseWindow(dpy, c->frame); else XRaiseWindow(dpy, c->window);
             continue;
         }
         if (c->state == STATE_FULLSCREEN) {
+            Monitor *m = monitor_at(c->x);
             resize(c, m->x, m->y, m->width, m->height, 0);
-            if (c->frame) XRaiseWindow(dpy, c->frame);
-            else XRaiseWindow(dpy, c->window);
+            if (c->frame) XRaiseWindow(dpy, c->frame); else XRaiseWindow(dpy, c->window);
             continue;
         }
         if (n < MAX_CLIENTS) tiled[n++] = c;
     }
-
     int i = 0;
     while (i < n) {
         Client *c1 = tiled[i];
-        int col_x = m->x + outer_gaps + total_width + m->scroll_x;
-        int total_col_h = mon_h - 2 * outer_gaps;
+        Monitor *m = monitor_at(leftmost_mon()->x + outer_gaps + total_width + scroll_x);
+        int col_x = leftmost_mon()->x + outer_gaps + total_width + scroll_x;
+        int total_col_h = m->height - 2 * outer_gaps;
         int title_h = SHOW_TITLEBAR ? TITLE_HEIGHT : 0;
+        c1->x = col_x;
+        c1->y = m->y + outer_gaps;
         if (c1->state == STATE_MAXIMIZED) {
-            c1->x = col_x;
-            c1->y = mon_y + outer_gaps;
             c1->height = total_col_h - title_h;
             resize(c1, c1->x, c1->y, c1->width, c1->height, 0);
         } else {
-            c1->x = col_x;
-            c1->y = mon_y + outer_gaps;
             c1->width = col_w;
             c1->height = total_col_h - title_h;
             resize(c1, c1->x, c1->y, c1->width, c1->height, 0);
@@ -785,66 +820,45 @@ static void arrange(Monitor *m) {
     }
 }
 
-static void tile(Monitor *m) {
-    arrange(m);
-}
+static void tile(Monitor *m) { (void)m; arrange(); }
 
 static void monocle(Monitor *m) {
-    unsigned int n = 0;
+    (void)m;
     Client *c;
-    int mon_y = m->y;
-    int mon_h = m->height;
-    for (c = m->clients; c; c = c->next)
-        if (ISVISIBLE_MON(m, c)) n++;
+    unsigned int n = 0;
+    for (c = ws_clients[workspace]; c; c = c->next) if (ISVISIBLE(c)) n++;
     if (n > 0)
-        for (c = m->clients; c; c = c->next)
-            if (ISVISIBLE_MON(m, c)) {
-                int ch = mon_h - 2 * outer_gaps - (SHOW_TITLEBAR ? TITLE_HEIGHT : 0);
-                resize(c, m->x + outer_gaps, mon_y + outer_gaps, m->width - 2 * outer_gaps, ch, 0);
+        for (c = ws_clients[workspace]; c; c = c->next)
+            if (ISVISIBLE(c)) {
+                int ch = first_mon()->height - 2 * outer_gaps - (SHOW_TITLEBAR ? TITLE_HEIGHT : 0);
+                resize(c, leftmost_mon()->x + outer_gaps, leftmost_mon()->y + outer_gaps, first_mon()->width - 2 * outer_gaps, ch, 0);
             }
 }
 
-static void restack(Monitor *m) {
+static void restack(void) {
     Client *c;
     XEvent ev;
-    drawbar(m);
-    if (!m->sel) {
-        arrange(m);
-        return;
-    }
-    for (c = m->stack; c; c = c->next_stack)
-        if (c->ispanel)
-            XRaiseWindow(dpy, c->window);
-    for (c = m->stack; c; c = c->next_stack)
-        if (c->state == STATE_FULLSCREEN && ISVISIBLE_MON(m, c)) {
-            if (c->frame) XRaiseWindow(dpy, c->frame);
-            else XRaiseWindow(dpy, c->window);
+    drawbar(selmon);
+    if (!sel) { arrange(); return; }
+    for (c = ws_stack[workspace]; c; c = c->next_stack) if (c->ispanel) XRaiseWindow(dpy, c->window);
+    for (c = ws_stack[workspace]; c; c = c->next_stack)
+        if (c->state == STATE_FULLSCREEN && ISVISIBLE(c)) {
+            if (c->frame) XRaiseWindow(dpy, c->frame); else XRaiseWindow(dpy, c->window);
         }
-    for (c = m->stack; c; c = c->next_stack)
-        if (c->state == STATE_FLOATING && ISVISIBLE_MON(m, c) && c != m->sel) {
-            if (c->frame) XRaiseWindow(dpy, c->frame);
-            else XRaiseWindow(dpy, c->window);
+    for (c = ws_stack[workspace]; c; c = c->next_stack)
+        if (c->state == STATE_FLOATING && ISVISIBLE(c) && c != sel) {
+            if (c->frame) XRaiseWindow(dpy, c->frame); else XRaiseWindow(dpy, c->window);
         }
-    if (m->sel->state == STATE_FLOATING) {
-        if (m->sel->frame) XRaiseWindow(dpy, m->sel->frame);
-        else XRaiseWindow(dpy, m->sel->window);
+    if (sel->state == STATE_FLOATING) {
+        if (sel->frame) XRaiseWindow(dpy, sel->frame); else XRaiseWindow(dpy, sel->window);
     }
-    arrange(m);
+    arrange();
     while (XCheckMaskEvent(dpy, EnterWindowMask, &ev));
 }
 
-static void restack_all(void) {
-    Monitor *m;
-    for (m = mons; m; m = m->next) restack(m);
-}
+static void restack_all(void) { restack(); }
 
-static void sync_workspace(int ws) {
-    Monitor *m;
-    for (m = mons; m; m = m->next) {
-        m->workspace = ws;
-        m->scroll_x = 0;
-    }
-}
+static void sync_workspace(int ws) { workspace = ws; scroll_x = 0; }
 
 static void resize(Client *c, int x, int y, int w, int h, int interact) {
     if (w < 1) w = 1;
@@ -892,55 +906,51 @@ static void configure(Client *c) {
     XSendEvent(dpy, c->window, False, StructureNotifyMask, (XEvent *)&ce);
 }
 
-static void showhide(Monitor *m) {
+static void showhide(void) {
     Client *c;
-    for (c = m->clients; c; c = c->next) {
-        if (ISVISIBLE_MON(m, c)) {
-            if (c->frame) {
-                XMoveWindow(dpy, c->frame, c->x, c->y);
-                XMapWindow(dpy, c->frame);
+    int w;
+    for (w = 0; w < MAX_WORKSPACES; w++)
+        for (c = ws_clients[w]; c; c = c->next) {
+            if (w == workspace) {
+                if (c->frame) { XMoveWindow(dpy, c->frame, c->x, c->y); XMapWindow(dpy, c->frame); }
+                else XMoveWindow(dpy, c->window, c->x, c->y);
             } else {
-                XMoveWindow(dpy, c->window, c->x, c->y);
+                int hx = -(int)c->width - outer_gaps - 1;
+                int hy = -(int)c->height - TITLE_HEIGHT - outer_gaps - 1;
+                if (c->frame) XMoveWindow(dpy, c->frame, hx, hy);
+                else XMoveWindow(dpy, c->window, hx, hy);
             }
-        } else {
-            int hx = -(int)c->width - outer_gaps - 1;
-            int hy = -(int)c->height - TITLE_HEIGHT - outer_gaps - 1;
-            if (c->frame) XMoveWindow(dpy, c->frame, hx, hy);
-            else XMoveWindow(dpy, c->window, hx, hy);
         }
-    }
 }
 
 static void scrollleft(const char *arg) {
-    if (selmon->sel && selmon->sel->state == STATE_MAXIMIZED)
-        togglemaximize(NULL);
-    int total = get_total_strip_width(selmon);
-    if (total <= selmon->width) return;
-    selmon->scroll_x += SCROLL_STEP;
-    if (selmon->scroll_x > 0) selmon->scroll_x = 0;
-    arrange(selmon);
+    (void)arg;
+    if (sel && sel->state == STATE_MAXIMIZED) togglemaximize(NULL);
+    int total = get_total_strip_width();
+    if (total <= display_span()) return;
+    scroll_x += SCROLL_STEP;
+    if (scroll_x > 0) scroll_x = -(total - display_span());
+    arrange();
 }
 
 static void scrollright(const char *arg) {
-    if (selmon->sel && selmon->sel->state == STATE_MAXIMIZED)
-        togglemaximize(NULL);
-    int total = get_total_strip_width(selmon);
-    if (total <= selmon->width) return;
-    int max_scroll = -(total - selmon->width);
-    if (max_scroll > 0) max_scroll = 0;
-    selmon->scroll_x -= SCROLL_STEP;
-    if (selmon->scroll_x < max_scroll) selmon->scroll_x = max_scroll;
-    arrange(selmon);
+    (void)arg;
+    if (sel && sel->state == STATE_MAXIMIZED) togglemaximize(NULL);
+    int total = get_total_strip_width();
+    if (total <= display_span()) return;
+    scroll_x -= SCROLL_STEP;
+    if (scroll_x < -(total - display_span())) scroll_x = 0;
+    arrange();
 }
 
 static void ws_up(const char *arg) {
-    int prev_ws = selmon->workspace;
-    if (selmon->workspace > 0) {
-        selmon->lastsel[prev_ws] = selmon->sel;
-        sync_workspace(selmon->workspace - 1);
-        if (selmon->lastsel[selmon->workspace]) {
-            focus(selmon->lastsel[selmon->workspace]);
-            ensure_visible(selmon->lastsel[selmon->workspace]);
+    int prev_ws = workspace;
+    if (workspace > 0) {
+        lastsel[prev_ws] = sel;
+        sync_workspace(workspace - 1);
+        if (lastsel[workspace]) {
+            focus(lastsel[workspace]);
+            ensure_visible(lastsel[workspace]);
         } else {
             focus(NULL);
         }
@@ -950,13 +960,13 @@ static void ws_up(const char *arg) {
 }
 
 static void ws_down(const char *arg) {
-    int prev_ws = selmon->workspace;
-    if (selmon->workspace < MAX_WORKSPACES - 1) {
-        selmon->lastsel[prev_ws] = selmon->sel;
-        sync_workspace(selmon->workspace + 1);
-        if (selmon->lastsel[selmon->workspace]) {
-            focus(selmon->lastsel[selmon->workspace]);
-            ensure_visible(selmon->lastsel[selmon->workspace]);
+    int prev_ws = workspace;
+    if (workspace < MAX_WORKSPACES - 1) {
+        lastsel[prev_ws] = sel;
+        sync_workspace(workspace + 1);
+        if (lastsel[workspace]) {
+            focus(lastsel[workspace]);
+            ensure_visible(lastsel[workspace]);
         } else {
             focus(NULL);
         }
@@ -975,124 +985,123 @@ static void setgaps(const char *arg) {
 }
 
 static void ensure_visible(Client *c) {
-    Monitor *m = c ? (c->monitor ? c->monitor : selmon) : selmon;
     Client *cl;
     int pos = 0, found = 0;
-    int usable = m->width - 2 * outer_gaps;
+    int usable = first_mon()->width - 2 * outer_gaps;
     int col_w = (usable - inner_gaps) / 2;
     int actual_inner = usable - 2 * col_w;
     if (col_w < 200) { col_w = 200; actual_inner = inner_gaps; }
     int win_w;
-
-    if (!c || c->state == STATE_FLOATING || c->state == STATE_FULLSCREEN) return;
-
-    for (cl = m->clients; cl; cl = cl->next) {
-        if (!ISVISIBLE_MON(m, cl) || cl->state == STATE_FLOATING || cl->state == STATE_FULLSCREEN) continue;
+    if (!c || c->state == STATE_FLOATING || c->ispanel) return;
+    for (cl = ws_clients[workspace]; cl; cl = cl->next) {
+        if (cl->state == STATE_FLOATING || cl->ispanel) continue;
         if (cl == c) { found = 1; break; }
-        if (cl->state == STATE_MAXIMIZED)
-            pos += cl->width + actual_inner;
-        else
-            pos += col_w + actual_inner;
+        if (cl->state == STATE_MAXIMIZED) pos += cl->width + actual_inner;
+        else if (cl->state != STATE_FULLSCREEN) pos += col_w + actual_inner;
     }
     if (!found) return;
-
-    if (c->state == STATE_MAXIMIZED) {
-        int target_x = m->x + outer_gaps + m->scroll_x + pos;
-        int target_right = target_x + c->width;
-        int screen_right = m->x + m->width - outer_gaps;
-        int screen_left = m->x + outer_gaps;
-
-        if (target_x < screen_left)
-            m->scroll_x += screen_left - target_x;
-        else if (target_right > screen_right)
-            m->scroll_x -= target_right - screen_right;
-    } else {
-        win_w = col_w;
-        int win_left = m->x + outer_gaps + pos + m->scroll_x;
+    win_w = c->state == STATE_MAXIMIZED ? c->width : col_w;
+    {
+        int win_left = leftmost_mon()->x + outer_gaps + pos + scroll_x;
         int win_right = win_left + win_w;
-        int bound_left = m->x + outer_gaps;
-        int bound_right = m->x + m->width - outer_gaps;
-
-        if (win_left < bound_left)
-            m->scroll_x += bound_left - win_left;
-        else if (win_right > bound_right)
-            m->scroll_x -= win_right - bound_right;
+        int bound_left = leftmost_mon()->x + outer_gaps;
+        int bound_right = leftmost_mon()->x + display_span() - outer_gaps;
+        if (win_left < bound_left) scroll_x += bound_left - win_left;
+        else if (win_right > bound_right) scroll_x -= win_right - bound_right;
     }
+    clamp_scroll();
+}
 
-    int total = get_total_strip_width(m);
-    if (total < m->width) {
-#if STRIP_ALIGN == 0
-        m->scroll_x = 0;
-#elif STRIP_ALIGN == 1
-        m->scroll_x = m->width - total;
-#else
-        m->scroll_x = (m->width - total) / 2;
-#endif
-    } else {
-        int max_scroll = -(total - m->width);
-        if (m->scroll_x > 0) m->scroll_x = 0;
-        if (m->scroll_x < max_scroll) m->scroll_x = max_scroll;
+static Client *next_visible(Client *from, int dir) {
+    Client *c = dir > 0 ? from->next : from->prev;
+    while (c && !is_tiled(c)) c = dir > 0 ? c->next : c->prev;
+    if (c) return c;
+    if (dir > 0) {
+        for (c = ws_clients[workspace]; c && !is_tiled(c); c = c->next);
+        return c != from ? c : NULL;
+    }
+    {
+        Client *last = NULL;
+        for (c = ws_clients[workspace]; c; c = c->next) if (is_tiled(c)) last = c;
+        return last != from ? last : NULL;
     }
 }
 
 static void focusleft(const char *arg) {
-    Client *c;
-    if (!selmon->sel) {
-        for (c = selmon->clients; c && !ISVISIBLE_MON(selmon, c); c = c->next);
+    Client *c = NULL;
+    int sx;
+    (void)arg;
+    if (!sel) {
+        for (c = ws_clients[workspace]; c && !is_tiled(c); c = c->next);
         if (c) focus(c);
         return;
     }
-    for (c = selmon->sel->prev; c && !ISVISIBLE_MON(selmon, c); c = c->prev);
-    if (!c)
-        for (c = selmon->stack; c && !ISVISIBLE_MON(selmon, c); c = c->next_stack);
+    c = next_visible(sel, -1);
     if (c) {
+        sx = scroll_x;
         focus(c);
         ensure_visible(c);
-        restack(selmon);
+        if (scroll_x != sx) restack();
     }
 }
 
 static void focusright(const char *arg) {
-    Client *c;
-    if (!selmon->sel) {
-        for (c = selmon->clients; c && !ISVISIBLE_MON(selmon, c); c = c->next);
+    Client *c = NULL;
+    int sx;
+    (void)arg;
+    if (!sel) {
+        for (c = ws_clients[workspace]; c && !is_tiled(c); c = c->next);
         if (c) focus(c);
         return;
     }
-    for (c = selmon->sel->next; c && !ISVISIBLE_MON(selmon, c); c = c->next);
-    if (!c)
-        for (c = selmon->clients; c && !ISVISIBLE_MON(selmon, c); c = c->next);
+    c = next_visible(sel, 1);
     if (c) {
+        sx = scroll_x;
         focus(c);
         ensure_visible(c);
-        restack(selmon);
+        if (scroll_x != sx) restack();
     }
 }
 
 static void attach(Client *c) {
     if (INSERT_END) {
         Client *last;
-        for (last = c->monitor->clients; last && last->next; last = last->next);
+        for (last = ws_clients[c->workspace]; last && last->next; last = last->next);
         if (last) {
             last->next = c;
             c->prev = last;
         } else {
-            c->monitor->clients = c;
+            ws_clients[c->workspace] = c;
             c->prev = NULL;
         }
     } else {
-        c->next = c->monitor->clients;
-        if (c->monitor->clients) c->monitor->clients->prev = c;
-        c->monitor->clients = c;
+        c->next = ws_clients[c->workspace];
+        if (ws_clients[c->workspace]) ws_clients[c->workspace]->prev = c;
+        ws_clients[c->workspace] = c;
         c->prev = NULL;
     }
 }
 
 static void attachstack(Client *c) {
-    c->next_stack = c->monitor->stack;
-    if (c->monitor->stack) c->monitor->stack->prev_stack = c;
-    c->monitor->stack = c;
+    c->next_stack = ws_stack[c->workspace];
+    if (ws_stack[c->workspace]) ws_stack[c->workspace]->prev_stack = c;
+    ws_stack[c->workspace] = c;
     c->prev_stack = NULL;
+}
+
+static void move_client_workspace(Client *c, int ws) {
+    int old = c->workspace;
+    if (old == ws) return;
+    if (c->prev) c->prev->next = c->next;
+    if (c->next) c->next->prev = c->prev;
+    if (c == ws_clients[old]) ws_clients[old] = c->next;
+    if (c->next_stack) c->next_stack->prev_stack = c->prev_stack;
+    if (c->prev_stack) c->prev_stack->next_stack = c->next_stack;
+    if (c == ws_stack[old]) ws_stack[old] = c->next_stack;
+    c->next = c->prev = c->next_stack = c->prev_stack = NULL;
+    c->workspace = ws;
+    attach(c);
+    attachstack(c);
 }
 
 static void manage(Window w, XWindowAttributes *wa) {
@@ -1109,14 +1118,11 @@ static void manage(Window w, XWindowAttributes *wa) {
     Monitor *m = selmon;
     { int px, py;
       if (getrootptr(&px, &py)) m = pointtomon(px, py); }
-    int usable = m->width - 2 * outer_gaps;
-    int col_w = (usable - inner_gaps) / 2;
-    if (col_w < 200) col_w = 200;
-
     c->state = STATE_MAXIMIZED;
     c->prev_state = STATE_MAXIMIZED;
-    c->width = col_w;
-    c->workspace = m->workspace;
+    c->width = (first_mon()->width - 2 * outer_gaps) * NEW_WINDOW_WIDTH_PERCENT / 100;
+    if (c->width < 200) c->width = 200;
+    c->workspace = workspace;
     {
         long ws = getdesktop(w);
         if (ws >= 0 && ws < MAX_WORKSPACES)
@@ -1176,46 +1182,33 @@ static void manage(Window w, XWindowAttributes *wa) {
         focus(c);
         ensure_visible(c);
     }
-    restack(c->monitor);
+    restack();
     updateworkspaces();
 }
 
 static void unmanage(Client *c, int destroyed) {
-    Monitor *m = c->monitor;
+    int i, ws = c->workspace;
     Client *nextfocus = NULL;
-    Monitor *mon;
-    if (!m) { free(c); return; }
-
-    for (mon = mons; mon; mon = mon->next) {
-        int i;
-        for (i = 0; i < MAX_WORKSPACES; i++) {
-            if (mon->lastsel[i] == c)
-                mon->lastsel[i] = NULL;
-        }
-    }
-
-    if (c == m->sel) {
-        if (c->prev && ISVISIBLE_MON(m, c->prev))
-            nextfocus = c->prev;
-        else if (c->next && ISVISIBLE_MON(m, c->next))
-            nextfocus = c->next;
+    if (c == sel) {
+        if (c->prev && is_tiled(c->prev)) nextfocus = c->prev;
+        else if (c->next && is_tiled(c->next)) nextfocus = c->next;
         else {
             Client *cl;
-            for (cl = m->clients; cl && (cl == c || !ISVISIBLE_MON(m, cl)); cl = cl->next);
-            if (cl) nextfocus = cl;
+            for (cl = ws_clients[ws]; cl && cl != c; cl = cl->next)
+                if (is_tiled(cl)) { nextfocus = cl; break; }
         }
-        m->sel = NULL;
+        sel = NULL;
     } else {
-        nextfocus = m->sel;
+        nextfocus = sel;
     }
-
+    for (i = 0; i < MAX_WORKSPACES; i++)
+        if (lastsel[i] == c) lastsel[i] = NULL;
     if (c->prev) c->prev->next = c->next;
     if (c->next) c->next->prev = c->prev;
-    if (c == m->clients) m->clients = c->next;
+    if (c == ws_clients[ws]) ws_clients[ws] = c->next;
     if (c->next_stack) c->next_stack->prev_stack = c->prev_stack;
     if (c->prev_stack) c->prev_stack->next_stack = c->next_stack;
-    if (c == m->stack) m->stack = c->next_stack;
-
+    if (c == ws_stack[ws]) ws_stack[ws] = c->next_stack;
     if (!destroyed) {
         XSetErrorHandler(xerrordummy);
         XSelectInput(dpy, c->window, NoEventMask);
@@ -1238,15 +1231,15 @@ static void unmanage(Client *c, int destroyed) {
     XUngrabKeyboard(dpy, CurrentTime);
     focus(nextfocus);
     updateclientlist();
-    restack(m);
+    restack();
     updateworkspaces();
 }
 
 static void killclient(const char *arg) {
-    if (!selmon->sel) return;
-    if (!sendevent(selmon->sel, wmatom[WMDelete])) {
+    if (!sel) return;
+    if (!sendevent(sel, wmatom[WMDelete])) {
         XSetErrorHandler(xerrordummy);
-        XKillClient(dpy, selmon->sel->window);
+        XKillClient(dpy, sel->window);
         XSync(dpy, False);
         XSetErrorHandler(xerror);
     }
@@ -1283,13 +1276,13 @@ static void setfullscreen(Client *c, int fullscreen) {
 }
 
 static void togglefullscreen(const char *arg) {
-    if (!selmon->sel) return;
-    setfullscreen(selmon->sel, selmon->sel->state != STATE_FULLSCREEN);
-    restack(selmon->sel->monitor ? selmon->sel->monitor : selmon);
+    if (!sel) return;
+    setfullscreen(sel, sel->state != STATE_FULLSCREEN);
+    restack();
 }
 
 static void togglemaximize(const char *arg) {
-    Client *c = selmon->sel;
+    Client *c = sel;
     if (!c) return;
     if (c->state == STATE_MAXIMIZED) {
         c->state = STATE_NORMAL;
@@ -1300,15 +1293,15 @@ static void togglemaximize(const char *arg) {
         c->orig_width = c->width;
         c->orig_height = c->height;
         c->state = STATE_MAXIMIZED;
-        c->width = selmon->width - 2 * outer_gaps;
+        c->width = first_mon()->width - 2 * outer_gaps;
     }
     focus(c);
     ensure_visible(c);
-    restack(selmon);
+    restack();
 }
 
 static void togglefloating(const char *arg) {
-    Client *c = selmon->sel;
+    Client *c = sel;
     if (!c) return;
     if (c->state == STATE_FULLSCREEN) setfullscreen(c, 0);
     if (c->state == STATE_MAXIMIZED) {
@@ -1336,30 +1329,30 @@ static void togglefloating(const char *arg) {
         c->x = selmon->x + (selmon->width - c->width) / 2;
         c->y = selmon->y + (selmon->height - c->height) / 2;
     }
-    restack(selmon);
+    restack();
 }
 
 static void zoom(const char *arg) {
-    Client *c = selmon->sel;
+    Client *c = sel;
     if (!c || c->state != STATE_NORMAL) return;
-    if (c != selmon->clients) {
+    if (c != ws_clients[c->workspace]) {
         if (c->prev) c->prev->next = c->next;
         if (c->next) c->next->prev = c->prev;
-        c->next = selmon->clients;
+        c->next = ws_clients[c->workspace];
         c->prev = NULL;
-        selmon->clients->prev = c;
-        selmon->clients = c;
+        ws_clients[c->workspace]->prev = c;
+        ws_clients[c->workspace] = c;
     }
     focus(c);
-    restack(selmon);
+    restack();
 }
 
 static void tag(const char *arg) {
     int tag;
-    if (!selmon->sel) return;
+    if (!sel) return;
     tag = arg[0] - '0';
     if (tag >= 0 && tag < MAX_WORKSPACES)
-        selmon->sel->workspace = tag;
+        move_client_workspace(sel, tag);
     focus(NULL);
     restack_all();
     updateworkspaces();
@@ -1367,11 +1360,11 @@ static void tag(const char *arg) {
 
 static void toggletag(const char *arg) {
     int tag;
-    if (!selmon->sel) return;
+    if (!sel) return;
     tag = arg[0] - '0';
     if (tag >= 0 && tag < MAX_WORKSPACES) {
-        if (selmon->sel->workspace == tag) selmon->sel->workspace = 0;
-        else selmon->sel->workspace = tag;
+        if (sel->workspace == tag) move_client_workspace(sel, 0);
+        else move_client_workspace(sel, tag);
     }
     focus(NULL);
     restack_all();
@@ -1380,17 +1373,17 @@ static void toggletag(const char *arg) {
 
 static void view(const char *arg) {
     int tag;
-    int prev_ws = selmon->workspace;
-    selmon->lastsel[prev_ws] = selmon->sel;
+    int prev_ws = workspace;
+    lastsel[prev_ws] = sel;
     if (arg == NULL) {
-        sync_workspace(selmon->workspace ? 0 : 1);
+        sync_workspace(workspace ? 0 : 1);
     } else {
         tag = arg[0] - '0';
         if (tag >= 0 && tag < MAX_WORKSPACES) sync_workspace(tag);
     }
-    if (selmon->lastsel[selmon->workspace]) {
-        focus(selmon->lastsel[selmon->workspace]);
-        ensure_visible(selmon->lastsel[selmon->workspace]);
+    if (lastsel[workspace]) {
+        focus(lastsel[workspace]);
+        ensure_visible(lastsel[workspace]);
     } else {
         focus(NULL);
     }
@@ -1402,7 +1395,7 @@ static void toggleview(const char *arg) {
     int tag;
     tag = arg[0] - '0';
     if (tag >= 0 && tag < MAX_WORKSPACES) {
-        if (selmon->workspace == tag) sync_workspace(0);
+        if (workspace == tag) sync_workspace(0);
         else sync_workspace(tag);
     }
     focus(NULL);
@@ -1411,22 +1404,13 @@ static void toggleview(const char *arg) {
 }
 
 static void tagmon(const char *arg) {
-    if (!selmon->sel || !mons->next) return;
-    sendmon(selmon->sel, arg[0] == '-' ? selmon->prev : selmon->next);
+    if (!sel || !mons->next) return;
+    sendmon(sel, arg[0] == '-' ? selmon->prev : selmon->next);
 }
 
 static void sendmon(Client *c, Monitor *m) {
     if (c->monitor == m) return;
-    if (c->prev) c->prev->next = c->next;
-    if (c->next) c->next->prev = c->prev;
-    if (c == c->monitor->clients) c->monitor->clients = c->next;
-    if (c->next_stack) c->next_stack->prev_stack = c->prev_stack;
-    if (c->prev_stack) c->prev_stack->next_stack = c->next_stack;
-    if (c == c->monitor->stack) c->monitor->stack = c->next_stack;
     c->monitor = m;
-    c->workspace = m->workspace;
-    attach(c);
-    attachstack(c);
     selmon = m;
     focus(c);
     restack_all();
@@ -1439,14 +1423,14 @@ typedef struct {
     int count;
 } ColumnInfo;
 
-static int get_columns(Monitor *m, ColumnInfo *cols, int max_cols) {
+static int get_columns(ColumnInfo *cols, int max_cols) {
     Client *c;
     Client *tiled[MAX_CLIENTS];
     int n = 0;
     int num_cols = 0;
 
-    for (c = m->clients; c; c = c->next) {
-        if (!ISVISIBLE_MON(m, c) || c->state == STATE_FLOATING || c->state == STATE_FULLSCREEN || c->ispanel)
+    for (c = ws_clients[workspace]; c; c = c->next) {
+        if (c->state == STATE_FLOATING || c->state == STATE_FULLSCREEN || c->ispanel)
             continue;
         if (n < MAX_CLIENTS)
             tiled[n++] = c;
@@ -1468,17 +1452,17 @@ static void movemouse(const char *arg) {
     Client *c;
     XEvent ev;
     Time lasttime = 0;
-    if (!(c = selmon->sel)) return;
+    if (!(c = sel)) return;
     if (c->state == STATE_FULLSCREEN) return;
 
-    restack(selmon);
+    restack();
     ocx = c->x;
     ocy = c->y;
     if (XGrabPointer(dpy, root, False, MOUSEMASK, GrabModeAsync, GrabModeAsync,
         None, cursor_move, CurrentTime) != GrabSuccess) return;
     if (!getrootptr(&x, &y)) return;
 
-    int orig_scroll_x = selmon->scroll_x;
+    int orig_scroll_x = scroll_x;
     int dragging = 0;
 
     if (SHOW_MOVE_INDICATOR && indicator_win != None) {
@@ -1524,21 +1508,12 @@ static void movemouse(const char *arg) {
                     dragging = 1;
 
                 if (dragging && abs(dy) > SNAP) {
-                    selmon->scroll_x = orig_scroll_x + dx;
+                    scroll_x = orig_scroll_x + dx;
 
-                    int total = get_total_strip_width(selmon);
-                    if (total < selmon->width) {
-                        selmon->scroll_x = (selmon->width - total) / 2;
-                    } else {
-                        int max_scroll = -(total - selmon->width);
-                        if (max_scroll > 0) max_scroll = 0;
-                        if (selmon->scroll_x > 0) selmon->scroll_x = 0;
-                        if (selmon->scroll_x < max_scroll) selmon->scroll_x = max_scroll;
-                    }
-
-                    arrange(selmon);
+                    clamp_scroll();
+                    arrange();
                 } else if (dragging) {
-                    int usable = selmon->width - 2 * outer_gaps;
+                    int usable = first_mon()->width - 2 * outer_gaps;
                     int col_w = (usable - inner_gaps) / 2;
                     int actual_inner = usable - 2 * col_w;
                     if (col_w < 200) { col_w = 200; actual_inner = inner_gaps; }
@@ -1547,7 +1522,7 @@ static void movemouse(const char *arg) {
                     int threshold = win_w / 4;
 
                     ColumnInfo cols[MAX_CLIENTS];
-                    int num_cols = get_columns(selmon, cols, MAX_CLIENTS);
+                    int num_cols = get_columns(cols, MAX_CLIENTS);
                     int c_col = -1;
                     for (int ci = 0; ci < num_cols; ci++) {
                         if (c == cols[ci].first || c == cols[ci].last) {
@@ -1560,27 +1535,27 @@ static void movemouse(const char *arg) {
                         Client *t_last = cols[c_col + 1].last;
                         if (c->prev) c->prev->next = c->next;
                         if (c->next) c->next->prev = c->prev;
-                        if (c == selmon->clients) selmon->clients = c->next;
+                        if (c == ws_clients[workspace]) ws_clients[workspace] = c->next;
                         c->prev = t_last;
                         c->next = t_last->next;
                         if (t_last->next) t_last->next->prev = c;
                         t_last->next = c;
                         x += win_w + actual_inner;
                         ocx = c->x;
-                        arrange(selmon);
+                        arrange();
                     } else if (dx < -threshold && c_col > 0) {
                         Client *t_first = cols[c_col - 1].first;
                         if (c->prev) c->prev->next = c->next;
                         if (c->next) c->next->prev = c->prev;
-                        if (c == selmon->clients) selmon->clients = c->next;
+                        if (c == ws_clients[workspace]) ws_clients[workspace] = c->next;
                         c->prev = t_first->prev;
                         c->next = t_first;
                         if (t_first->prev) t_first->prev->next = c;
-                        else selmon->clients = c;
+                        else ws_clients[workspace] = c;
                         t_first->prev = c;
                         x -= win_w + actual_inner;
                         ocx = c->x;
-                        arrange(selmon);
+                        arrange();
                     }
                 }
             }
@@ -1605,10 +1580,10 @@ static void resizemouse(const char *arg) {
     Client *c;
     XEvent ev;
     Time lasttime = 0;
-    if (!(c = selmon->sel)) return;
+    if (!(c = sel)) return;
     if (c->state == STATE_FULLSCREEN) return;
     
-    restack(selmon);
+    restack();
     if (XGrabPointer(dpy, root, False, MOUSEMASK, GrabModeAsync, GrabModeAsync,
         None, cursor_resize, CurrentTime) != GrabSuccess) return;
     XWarpPointer(dpy, None, c->window, 0, 0, 0, 0, c->width - 1, c->height - 1);
@@ -1646,17 +1621,8 @@ static void resizemouse(const char *arg) {
                 c->width = nw;
                 c->height = nh;
                 
-                int total = get_total_strip_width(selmon);
-                if (total < selmon->width) {
-                    selmon->scroll_x = (selmon->width - total) / 2;
-                } else {
-                    int max_scroll = -(total - selmon->width);
-                    if (max_scroll > 0) max_scroll = 0;
-                    if (selmon->scroll_x > 0) selmon->scroll_x = 0;
-                    if (selmon->scroll_x < max_scroll) selmon->scroll_x = max_scroll;
-                }
-                
-                arrange(selmon);
+                clamp_scroll();
+                arrange();
             }
             break;
         }
@@ -1685,12 +1651,12 @@ static void drawtitle(Client *c) {
     int th = TITLE_HEIGHT;
     int fw = c->width;
 
-    XSetForeground(dpy, gc, (c == selmon->sel) ? col_title_active_bg : col_title_inactive_bg);
+    XSetForeground(dpy, gc, (c == sel) ? col_title_active_bg : col_title_inactive_bg);
     XFillRectangle(dpy, c->frame, gc, 0, 0, fw, th);
 
     #if SHOW_TITLE
     if (c->title[0]) {
-        XSetForeground(dpy, gc, (c == selmon->sel) ? col_title_active_fg : col_title_inactive_fg);
+        XSetForeground(dpy, gc, (c == sel) ? col_title_active_fg : col_title_inactive_fg);
         int len = strlen(c->title);
         XDrawString(dpy, c->frame, gc, 4, th - 4, c->title, len > 60 ? 60 : len);
     }
@@ -1699,7 +1665,7 @@ static void drawtitle(Client *c) {
     #if SHOW_BUTTONS
     int bx = fw - BUTTON_SIZE - BUTTON_MARGIN;
     int by = BUTTON_MARGIN;
-    XSetForeground(dpy, gc, (c == selmon->sel) ? col_title_active_fg : col_title_inactive_fg);
+    XSetForeground(dpy, gc, (c == sel) ? col_title_active_fg : col_title_inactive_fg);
     XDrawRectangle(dpy, c->frame, gc, bx, by, BUTTON_SIZE, BUTTON_SIZE);
     XDrawLine(dpy, c->frame, gc, bx+2, by+2, bx+BUTTON_SIZE-3, by+BUTTON_SIZE-3);
     XDrawLine(dpy, c->frame, gc, bx+2, by+BUTTON_SIZE-3, bx+BUTTON_SIZE-3, by+2);
@@ -1709,12 +1675,12 @@ static void drawtitle(Client *c) {
     #endif
 
     if (BORDER_WIDTH > 0) {
-        XSetForeground(dpy, gc, (c == selmon->sel) ? col_sel_outer_border : col_norm_outer_border);
+        XSetForeground(dpy, gc, (c == sel) ? col_sel_outer_border : col_norm_outer_border);
         int frame_h = c->height + th;
         int i;
         for (i = 0; i < OUTER_BORDER_WIDTH; i++)
             XDrawRectangle(dpy, c->frame, gc, i, i, fw - 2*i - 1, frame_h - 2*i - 1);
-        XSetForeground(dpy, gc, (c == selmon->sel) ? col_sel_inner_border : col_norm_inner_border);
+        XSetForeground(dpy, gc, (c == sel) ? col_sel_inner_border : col_norm_inner_border);
         for (i = OUTER_BORDER_WIDTH; i < BORDER_WIDTH; i++)
             XDrawRectangle(dpy, c->frame, gc, i, i, fw - 2*i - 1, frame_h - 2*i - 1);
     }
@@ -1726,14 +1692,14 @@ static void buttonpress(XEvent *e) {
     XButtonPressedEvent *ev = &e->xbutton;
 
     if ((c = wintoclient(ev->window))) {
-        if (!c->ispanel && c != selmon->sel) {
+        if (!c->ispanel && c != sel) {
             focus(c);
-            restack(selmon);
+            restack();
         }
     } else if ((c = frametoclient(ev->window))) {
-        if (!c->ispanel && c != selmon->sel) {
+        if (!c->ispanel && c != sel) {
             focus(c);
-            restack(selmon);
+            restack();
         }
         #if SHOW_BUTTONS
         int fx, fy;
@@ -1758,9 +1724,9 @@ static void buttonpress(XEvent *e) {
         unsigned int mask;
         if (XQueryPointer(dpy, root, &child, &child, &rx, &ry, &cx, &cy, &mask))
             if ((c = wintoclient(child))) {
-                if (!c->ispanel && c != selmon->sel) {
+                if (!c->ispanel && c != sel) {
                     focus(c);
-                    restack(selmon);
+                    restack();
                 }
             }
     }
@@ -1781,9 +1747,9 @@ static void enternotify(XEvent *e) {
     Client *c;
     if ((ev->mode != NotifyNormal || ev->detail == NotifyInferior) && ev->window != root)
         return;
-    if ((c = wintoclient(ev->window)) && ISVISIBLE_MON(c->monitor ? c->monitor : selmon, c) && !c->ispanel) {
+    if ((c = wintoclient(ev->window)) && c->workspace == workspace && !c->ispanel) {
         focus(c);
-        restack(selmon);
+        restack();
     }
 #endif
 }
@@ -1802,7 +1768,7 @@ static void clientmessage(XEvent *e) {
     if (cme->message_type == wmatom[WMProtocols] && cme->data.l[0] == wmatom[WMDelete])
         killclient(NULL);
     else if (cme->message_type == XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False)) {
-        if (c != selmon->sel) { focus(c); restack(selmon); }
+        if (c != sel) { focus(c); restack(); }
     }
     else if (cme->message_type == netatom[NetWMState]) {
         unsigned long action = cme->data.l[0];
@@ -1815,7 +1781,7 @@ static void clientmessage(XEvent *e) {
             else if (action == 2)          target_fs = (c->state != STATE_FULLSCREEN);
             if (target_fs != -1) {
                 setfullscreen(c, target_fs);
-                restack(c->monitor ? c->monitor : selmon);
+                restack();
             }
         }
     }
@@ -1829,7 +1795,7 @@ static void configurenotify(XEvent *e) {
         if (updategeom()) {
             Monitor *mm;
             XClearWindow(dpy, root);
-            for (mm = mons; mm; mm = mm->next) restack(mm);
+            restack();
         }
     }
 }
@@ -1846,7 +1812,7 @@ static void configurerequest(XEvent *e) {
             if (ev->value_mask & CWY) c->y = ev->y;
             if (ev->value_mask & CWWidth) c->width = ev->width > 0 ? ev->width : 1;
             if (ev->value_mask & CWHeight) c->height = ev->height > 0 ? ev->height : 1;
-            if (ISVISIBLE_MON(c->monitor ? c->monitor : selmon, c)) resize(c, c->x, c->y, c->width, c->height, 0);
+            if (c->workspace == workspace) resize(c, c->x, c->y, c->width, c->height, 0);
         } else {
             configure(c);
         }
@@ -1866,7 +1832,7 @@ static void destroynotify(XEvent *e) {
 
 static void focusin(XEvent *e) {
     XFocusChangeEvent *ev = &e->xfocus;
-    if (selmon->sel && ev->window != selmon->sel->window) setfocus(selmon->sel);
+    if (sel && ev->window != sel->window) setfocus(sel);
 }
 
 static void keypress(XEvent *e) {
@@ -2045,10 +2011,10 @@ static void scan(void) {
 
 static void updateclientlist(void) {
     Client *c;
-    Monitor *m;
+    int w;
     XDeleteProperty(dpy, root, XInternAtom(dpy, "_NET_CLIENT_LIST", False));
-    for (m = mons; m; m = m->next)
-        for (c = m->clients; c; c = c->next)
+    for (w = 0; w < MAX_WORKSPACES; w++)
+        for (c = ws_clients[w]; c; c = c->next)
             XChangeProperty(dpy, root, XInternAtom(dpy, "_NET_CLIENT_LIST", False),
                 XA_WINDOW, 32, PropModeAppend, (unsigned char *)&(c->window), 1);
 }
@@ -2057,23 +2023,18 @@ static void updatestatus(void) {
 }
 
 static int workspace_has_clients(int ws) {
-    Monitor *m;
-    Client *c;
-    for (m = mons; m; m = m->next)
-        for (c = m->clients; c; c = c->next)
-            if (c->workspace == ws) return 1;
-    return 0;
+    return ws_clients[ws] != NULL;
 }
 
 static void updateworkspaces(void) {
     int i, pos = 0, count = 0;
     char names[256] = "";
     int ws_map[MAX_WORKSPACES];
-    Monitor *m;
     Client *c;
+    int w;
 
     for (i = 0; i < MAX_WORKSPACES; i++) {
-        if (workspace_has_clients(i) || i == selmon->workspace) {
+        if (workspace_has_clients(i) || i == workspace) {
             ws_map[count] = i;
             names[pos++] = '0' + i;
             names[pos++] = '\0';
@@ -2087,14 +2048,14 @@ static void updateworkspaces(void) {
         PropModeReplace, (unsigned char *)names, pos);
 
     {
-        long cd = selmon->workspace;
+        long cd = workspace;
         XChangeProperty(dpy, root, netatom[NetCurrentDesktop], XA_CARDINAL, 32,
             PropModeReplace, (unsigned char *)&cd, 1);
     }
 
     for (i = 0; i < count; i++) {
-        for (m = mons; m; m = m->next)
-            for (c = m->clients; c; c = c->next)
+        for (w = 0; w < MAX_WORKSPACES; w++)
+            for (c = ws_clients[w]; c; c = c->next)
                 if (c->workspace == ws_map[i]) {
                     long desktop = ws_map[i];
                     XChangeProperty(dpy, c->window, netatom[NetWMDesktop], XA_CARDINAL, 32,
@@ -2165,7 +2126,7 @@ static void setup(void) {
     XDeleteProperty(dpy, root, XInternAtom(dpy, "_NET_CLIENT_LIST", False));
     XDeleteProperty(dpy, root, XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False));
     scan();
-    { Monitor *mm; for (mm = mons; mm; mm = mm->next) showhide(mm); }
+    showhide();
     XSync(dpy, False);
     { XEvent ev; while (XCheckTypedEvent(dpy, UnmapNotify, &ev)); }
     autostart();
@@ -2189,14 +2150,18 @@ static void run(void) {
 static void cleanup(void) {
     Monitor *m;
     Client *c, *tmp;
-    for (m = mons; m; m = m->next) {
-        c = m->clients;
-        while (c) {
-            tmp = c->next;
-            unmanage(c, 0);
-            c = tmp;
+    {
+        int w;
+        for (w = 0; w < MAX_WORKSPACES; w++) {
+            c = ws_clients[w];
+            while (c) {
+                tmp = c->next;
+                unmanage(c, 0);
+                c = tmp;
+            }
         }
     }
+    (void)m;
     while (mons) {
         m = mons;
         mons = mons->next;

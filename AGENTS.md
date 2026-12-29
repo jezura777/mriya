@@ -1,9 +1,13 @@
 # AGENTS.md — mriya
 
 Scrolling X11 window manager (inspired by niri/i3): tiled windows sit on a
-single horizontal ribbon per monitor that scrolls horizontally
-(`Monitor.scroll_x`). No bar, no layouts beyond the strip; everything is
-configured at compile time.
+single global horizontal ribbon (one `scroll_x` for all monitors) that
+scrolls horizontally. No bar, no layouts beyond the strip; everything is
+configured at compile time. Workspace and ribbon order are global: one
+active workspace (`workspace`) and one `ws_clients[workspace]` /
+`ws_stack[workspace]` list per workspace. Column width uses the primary
+monitor (`first_mon()`); `focusleft`/`focusright` and `scrollleft`/`scrollright`
+wrap at the ends.
 
 ## Layout
 
@@ -55,8 +59,8 @@ main() -> setup() -> run() -> cleanup() -> execvp(argv[0]) if restart
   (designated-initializer table at `mriya.c:249`). `need_rekey` (SIGUSR1)
   re-grabs keys. `quit` sets `running=0`; `restartwm` also sets `restart=1`.
 - `manage()` / `unmanage()`: window adoption/removal, rule-less (see below),
-  `attach()`/`attachstack()` maintain two linked lists per `Monitor`
-  (`clients` = strip order, `stack` = stacking order).
+  `attach()`/`attachstack()` maintain `ws_clients[]`/`ws_stack[]` (strip /
+  stacking order) per workspace.
 - Layout is `arrange()` (== `tile()`); `monocle()` exists but is unused.
   `arrange()` lays visible tiled clients left-to-right in columns of
   `col_w` (half the usable width, min 200), full height minus
@@ -86,7 +90,7 @@ main() -> setup() -> run() -> cleanup() -> execvp(argv[0]) if restart
 - `rules[]` (`{class, instance, title, tags, isfloating, monitor}`) and
   `Layout`/`layouts[]` are **defined but never read** anywhere in
   `mriya.c` — editing them changes nothing. `manage()` hard-codes
-  `STATE_MAXIMIZED`, `selmon->workspace`, and `selmon` as monitor.
+  `STATE_MAXIMIZED`, global `workspace`, and `first_mon()` width.
 - Colours are `#define`d hex strings, resolved once in `initcolors()`.
   `TITLE_ACTIVE_*` aliases `SEL_BG`/`NORM_*` — change the base, not the
   alias. `MODKEY` is `Mod4Mask` (Super).
@@ -103,9 +107,9 @@ main() -> setup() -> run() -> cleanup() -> execvp(argv[0]) if restart
   fallback); objects preserved by index so `Client.monitor` stays valid.
   `focusmon`/`tagmon`/`sendmon` traverse `next`/`prev`.
   `lastsel[10]` remembers the last focused client per workspace.
-- Visibility is `ISVISIBLE_MON(m, C)` = `C->workspace == m->workspace`
+- Visibility is `ISVISIBLE(C)` = `C->workspace == workspace`
   (single-workspace view; no tag sets). `ws_up`/`ws_down`/`view`/
-  `toggleview` switch the workspace on **all** monitors via
+  `toggleview` switch the global workspace via
   `sync_workspace()` and `restack_all()`; hidden clients move to global
   off-screen (`-width-1`, `-height-TITLE_HEIGHT-1`), never just left of
   their own monitor (that lands on the neighbouring monitor).
@@ -146,9 +150,9 @@ main() -> setup() -> run() -> cleanup() -> execvp(argv[0]) if restart
   `get_total_strip_width()`; extra visible clients are silently dropped.
 - `MAX_WORKSPACES` (10) bounds `lastsel[]` and workspace parsing; `view`
   with `NULL` toggles between workspace 0 and 1 only.
-- `setgaps` clamps gaps at 0; `arrange()` clamps `scroll_x` to
-  `[-(total-width), 0]` and `STRIP_ALIGN` (0=left, 1=right, else center)
-  only matters when the strip is narrower than the monitor.
+- `setgaps` clamps gaps at 0; `clamp_scroll()` clamps global `scroll_x`
+  against `display_span()` (max_right − min_x across monitors) and
+  `STRIP_ALIGN` only matters when the strip is narrower than the display.
 - `Makefile` has no default `CFLAGS`: plain `make` compiles with the
   compiler's defaults. Strict flags produce only warnings (unused params,
   sign-compare, dead functions) — not errors.
