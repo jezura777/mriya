@@ -98,14 +98,17 @@ main() -> setup() -> run() -> cleanup() -> execvp(argv[0]) if restart
   (`STATE_NORMAL`/`FLOATING`/`MAXIMIZED`/`FULLSCREEN`, plus `prev_state`),
   `workspace` (0..`MAX_WORKSPACES-1` = 10), `orig_*` saved geometry for
   floating/maximizing, `ispanel` (dock-type windows, raised and unframed).
-- `Monitor`: single-instance in practice — `updategeom()` only ever creates
-  one monitor covering the whole screen (`DefaultScreen`/`DisplayWidth`),
-  never RANDR/Xinerama. `focusmon`/`tagmon`/`sendmon` traverse
-  `next`/`prev`, so multi-monitor support is inert scaffolding.
+- `Monitor`: discovered via RANDR `XRRGetMonitors` in `updategeom()`
+  (deduped by rect, `MAX_MONITORS` 32, `DisplayWidth`/`DisplayHeight`
+  fallback); objects preserved by index so `Client.monitor` stays valid.
+  `focusmon`/`tagmon`/`sendmon` traverse `next`/`prev`.
   `lastsel[10]` remembers the last focused client per workspace.
-- Visibility is `ISVISIBLE(C)` = `C->workspace == selmon->workspace`
-  (single-workspace view; no tag sets). `ws_up`/`ws_down`/`view` switch
-  `selmon->workspace` and reset `scroll_x = 0`.
+- Visibility is `ISVISIBLE_MON(m, C)` = `C->workspace == m->workspace`
+  (single-workspace view; no tag sets). `ws_up`/`ws_down`/`view`/
+  `toggleview` switch the workspace on **all** monitors via
+  `sync_workspace()` and `restack_all()`; hidden clients move to global
+  off-screen (`-width-1`, `-height-TITLE_HEIGHT-1`), never just left of
+  their own monitor (that lands on the neighbouring monitor).
 - `inner_gaps`/`outer_gaps` are runtime-mutable globals (initialized from
   `INNER_GAP`/`OUTER_GAP`) via `setgaps` (`+`/`-` ±2, `0` resets); they are
   not the `config.h` macros after startup.

@@ -12,7 +12,7 @@ mriya.o: config.h
 	${CC} ${CFLAGS} ${CPPFLAGS} -c $<
 
 ${PROG}: ${OBJS}
-	${CC} -o $@ ${OBJS} -lX11 ${LDFLAGS}
+	${CC} -o $@ ${OBJS} -lX11 -lXrandr ${LDFLAGS}
 
 install: all
 	mkdir -p ${DESTDIR}${PREFIX}/bin
